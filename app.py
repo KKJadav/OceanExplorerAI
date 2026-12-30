@@ -1,4 +1,3 @@
-
 import os
 import json
 import streamlit as st
@@ -7,10 +6,8 @@ import numpy as np
 
 from pathlib import Path
 from dotenv import load_dotenv
-from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
-from google import genai
-from google.genai import types
+from groq import Groq
 
 
 # --------------------------------------------------
@@ -26,21 +23,20 @@ st.set_page_config(
 
 
 # --------------------------------------------------
-# LOAD API KEY
+# LOAD GROQ API KEY
 # --------------------------------------------------
 
 load_dotenv()
 
 try:
-    api_key = st.secrets.get("GEMINI_API_KEY", "")
+    api_key = st.secrets.get("GROQ_API_KEY", "")
 except Exception:
     api_key = ""
 
 if not api_key:
-    api_key = os.getenv("GEMINI_API_KEY", "")
+    api_key = os.getenv("GROQ_API_KEY", "")
 
-
-GEMINI_MODEL = "gemini-4-hydrogen"
+GROQ_MODEL = "openai/gpt-oss-20b"
 
 
 # --------------------------------------------------
@@ -50,18 +46,15 @@ GEMINI_MODEL = "gemini-4-hydrogen"
 st.markdown("""
 <style>
 
-/* Main page */
 .stApp {
     background: #eaf6f8;
     color: #17384a;
 }
 
-/* Main content */
 [data-testid="stAppViewContainer"] {
     background: #eaf6f8;
 }
 
-/* Sidebar */
 [data-testid="stSidebar"] {
     background: #123449;
 }
@@ -70,17 +63,14 @@ st.markdown("""
     color: #ffffff !important;
 }
 
-/* Main headings */
 h1, h2, h3 {
     color: #123c50 !important;
 }
 
-/* Normal text */
 p, label, .stMarkdown {
     color: #244b5c;
 }
 
-/* Topic cards */
 div[data-testid="stVerticalBlockBorderWrapper"] {
     background: #ffffff;
     border: 1px solid #c5e0e5;
@@ -88,7 +78,6 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     padding: 10px;
 }
 
-/* Buttons */
 .stButton > button {
     background: #19a99e;
     color: white !important;
@@ -104,7 +93,6 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     border: none;
 }
 
-/* Chat question box */
 [data-testid="stChatInput"] {
     background: #ffffff !important;
     border: 2px solid #75b9c4 !important;
@@ -122,7 +110,6 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     opacity: 1 !important;
 }
 
-/* Chat messages */
 [data-testid="stChatMessage"] {
     background: #ffffff;
     border: 1px solid #d1e6e9;
@@ -130,19 +117,16 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     padding: 12px;
 }
 
-/* Expanders */
 [data-testid="stExpander"] {
     background: #ffffff;
     border: 1px solid #c5e0e5;
     border-radius: 10px;
 }
 
-/* Divider */
 hr {
     border-color: #c5dfe4;
 }
 
-/* Remove unnecessary top spacing */
 .block-container {
     padding-top: 2rem;
     padding-bottom: 2rem;
@@ -194,20 +178,20 @@ def load_resources():
 
 
 # --------------------------------------------------
-# LOAD GEMINI CLIENT
+# LOAD GROQ CLIENT
 # --------------------------------------------------
 
 if not api_key:
 
     st.error(
-        "Gemini API key is missing. "
-        "Please check your .env file."
+        "Groq API key is missing. "
+        "Please check your .env file or Streamlit Secrets."
     )
 
     st.stop()
 
 
-client = genai.Client(api_key=api_key)
+client = Groq(api_key=api_key)
 
 
 # --------------------------------------------------
@@ -219,7 +203,8 @@ def retrieve_documents(question, index, chunks, embedding_model):
     question_embedding = embedding_model.encode(
         [question],
         normalize_embeddings=True,
-        convert_to_numpy=True
+        convert_to_numpy=True,
+        show_progress_bar=False
     )
 
     question_embedding = np.asarray(
@@ -227,7 +212,8 @@ def retrieve_documents(question, index, chunks, embedding_model):
         dtype="float32"
     )
 
-    scores, indices = index.search(question_embedding, 4)
+    # Retrieve only the three most relevant chunks.
+    scores, indices = index.search(question_embedding, 3)
 
     results = []
 
@@ -248,7 +234,7 @@ def retrieve_documents(question, index, chunks, embedding_model):
 
 
 # --------------------------------------------------
-# GENERATE ANSWER USING GEMINI
+# GENERATE ANSWER USING GROQ STREAMING
 # --------------------------------------------------
 
 def generate_answer(question, retrieved_documents):
@@ -287,72 +273,62 @@ Content:
 You are Ocean Explorer AI, an educational chatbot
 that helps students learn about oceans and marine science.
 
-Answer questions using ONLY the information provided
-in the retrieved document context.
+STRICT RULES:
 
-Instructions:
+1. Answer ONLY using the supplied document context.
+2. Never invent facts or use outside knowledge.
+3. Explain concepts in simple, beginner-friendly English.
+4. Keep answers clear, relevant and concise.
+5. Use short paragraphs or bullet points when useful.
+6. If the context does not contain enough information,
+   say:
 
-1. Give clear, simple and educational answers.
-2. Explain concepts in beginner-friendly language.
-3. Do not invent information.
-4. Do not use outside knowledge.
-5. If the provided documents do not contain enough
-   information to answer the question, clearly say:
+"I could not find enough information about this
+topic in the available ocean documents."
 
-   "I could not find enough information about this
-   topic in the available ocean documents."
-
-6. Keep answers relevant to the user's question.
-7. Do not pretend to have searched the internet.
+7. Never pretend to have searched the internet.
 """
 
     prompt = f"""
-Document information:
+DOCUMENT CONTEXT:
 
 {context}
 
-User question:
+STUDENT QUESTION:
 {question}
 
-Provide an answer based only on the document information.
+Answer using only the document context.
+Keep the explanation concise and educational.
 """
 
-    try:
+    # Stream the answer as Groq generates it.
 
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                temperature=0.3,
-                max_output_tokens=1500,
-                thinking_config=types.ThinkingConfig(
-                    thinking_level=types.ThinkingLevel.LOW
-                )
-            )
-        )
+    stream = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {
+                "role": "system",
+                "content": system_prompt
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ],
+        temperature=0.3,
+        max_completion_tokens=700,
+        stream=True
+    )
 
-        answer = response.text
+    for chunk in stream:
 
-        if not answer or not answer.strip():
+        if not chunk.choices:
+            continue
 
-            return (
-                "I received an empty response from Gemini. "
-                "Please try asking your question again."
-            )
+        content = chunk.choices[0].delta.content
 
-        return answer
-
-    except Exception as error:
-
-        st.error(
-            f"Gemini error: {type(error).__name__}: {error}"
-        )
-
-        return (
-            "Sorry, I could not generate an answer right now. "
-            "Please try again."
-        )
+        if content:
+            yield content
 
 
 # --------------------------------------------------
@@ -533,12 +509,9 @@ st.write(
 # --------------------------------------------------
 
 if "messages" not in st.session_state:
-
     st.session_state.messages = []
 
-
 if "pending_question" not in st.session_state:
-
     st.session_state.pending_question = ""
 
 
@@ -577,7 +550,7 @@ user_question = st.chat_input(
 )
 
 
-# A topic card can also place a question here.
+# Topic cards can also place a question here.
 
 if st.session_state.pending_question:
 
@@ -598,12 +571,11 @@ if user_question:
     })
 
     with st.chat_message("user"):
-
         st.markdown(user_question)
 
     with st.chat_message("assistant"):
 
-        with st.spinner("Exploring ocean knowledge..."):
+        with st.spinner("Searching ocean documents..."):
 
             try:
 
@@ -631,13 +603,18 @@ if user_question:
                         "to the uploaded marine science material."
                     )
 
+                    st.markdown(answer)
                     sources = []
 
                 else:
 
-                    answer = generate_answer(
-                        user_question,
-                        relevant_documents
+                    # Stream the response directly into the chat.
+
+                    answer = st.write_stream(
+                        generate_answer(
+                            user_question,
+                            relevant_documents
+                        )
                     )
 
                     sources = []
@@ -669,18 +646,18 @@ if user_question:
                         if source_info not in sources:
                             sources.append(source_info)
 
-                st.markdown(answer)
+                    if sources:
 
-                if sources:
+                        with st.expander("📚 View Sources"):
 
-                    with st.expander("📚 View Sources"):
+                            for source in sources:
 
-                        for source in sources:
+                                st.markdown(
+                                    f"**{source['name']}** — "
+                                    f"Page {source['page']}"
+                                )
 
-                            st.markdown(
-                                f"**{source['name']}** — "
-                                f"Page {source['page']}"
-                            )
+                # Save the complete answer in chat history.
 
                 st.session_state.messages.append({
                     "role": "assistant",
